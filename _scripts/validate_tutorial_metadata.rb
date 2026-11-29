@@ -5,6 +5,7 @@
 require 'yaml'
 require 'date'
 require 'set'
+require_relative 'tutorial_metadata_aliases'
 
 class TutorialMetadataValidator
   attr_reader :schema, :errors, :warnings
@@ -19,12 +20,15 @@ class TutorialMetadataValidator
     @errors = []
     @warnings = []
 
+    tutorial_frontmatter = apply_legacy_aliases(tutorial_frontmatter || {})
     validate_required_fields(tutorial_frontmatter)
     validate_workflow(tutorial_frontmatter)
     validate_status(tutorial_frontmatter)
     validate_keywords(tutorial_frontmatter)
     validate_packages(tutorial_frontmatter)
+    validate_domains(tutorial_frontmatter)
     validate_legacy_fields(tutorial_frontmatter)
+    validate_versions(tutorial_frontmatter)
     check_recommended_fields(tutorial_frontmatter)
 
     {
@@ -35,9 +39,44 @@ class TutorialMetadataValidator
   end
   
   private
-  
+
+  # Schema sections may be missing; treat them as empty instead of crashing.
+  def schema_list(key)
+    Array(@schema[key])
+  end
+
+  # Same legacy-key handling as generate-tutorial-data.rb (shared module).
+  def apply_legacy_aliases(frontmatter)
+    fm, messages = TutorialMetadataAliases.resolve(frontmatter, schema_list('workflows'))
+    messages.each do |level, text, canonical, legacy|
+      if level == :invalid
+        # The generator ignores this value; here it is validated as the
+        # canonical field, so the author gets one "Invalid workflow" error.
+        fm[canonical] = frontmatter[legacy]
+        @warnings << "Legacy field '#{legacy}' used; rename it to '#{canonical}'"
+      else
+        @warnings << text.sub(/\Alegacy/, 'Legacy')
+      end
+    end
+    fm
+  end
+
+  def validate_domains(frontmatter)
+    domains = frontmatter['domains']
+    return if domains.nil?
+    unless domains.is_a?(Array)
+      @errors << "Domains must be a list"
+      return
+    end
+    allowed = schema_list('domains')
+    unknown = domains.reject { |d| allowed.include?(d) }
+    if unknown.any?
+      @errors << "Unknown domain(s): #{unknown.join(', ')}. Must be one of: #{allowed.join(', ')}"
+    end
+  end
+
   def validate_required_fields(frontmatter)
-    @schema['required_fields'].each do |field|
+    schema_list('required_fields').each do |field|
       unless frontmatter.key?(field) && !frontmatter[field].to_s.strip.empty?
         @errors << "Missing required field: #{field}"
       end
@@ -46,8 +85,8 @@ class TutorialMetadataValidator
   
   def validate_workflow(frontmatter)
     if frontmatter['workflow']
-      unless @schema['workflows'].include?(frontmatter['workflow'])
-        @errors << "Invalid workflow '#{frontmatter['workflow']}'. Must be one of: #{@schema['workflows'].join(', ')}"
+      unless schema_list('workflows').include?(frontmatter['workflow'])
+        @errors << "Invalid workflow '#{frontmatter['workflow']}'. Must be one of: #{schema_list('workflows').join(', ')}"
       end
     else
       @warnings << "Required field 'workflow' is missing"
@@ -56,8 +95,8 @@ class TutorialMetadataValidator
   
   def validate_status(frontmatter)
     if frontmatter['status']
-      unless @schema['status_values'].include?(frontmatter['status'])
-        @errors << "Invalid status '#{frontmatter['status']}'. Must be one of: #{@schema['status_values'].join(', ')}"
+      unless schema_list('status_values').include?(frontmatter['status'])
+        @errors << "Invalid status '#{frontmatter['status']}'. Must be one of: #{schema_list('status_values').join(', ')}"
       end
     else
       @warnings << "Recommended field 'status' is missing (defaulting to 'current')"
@@ -73,18 +112,18 @@ class TutorialMetadataValidator
         return
       end
       
-      rules = @schema['validation_rules']['keywords']
+      rules = (@schema['validation_rules'] || {})['keywords'] || {}
       
-      if keywords.length < rules['min']
+      if rules['min'] && keywords.length < rules['min']
         @warnings << "Only #{keywords.length} keywords provided. Recommended minimum: #{rules['min']}"
       end
       
-      if keywords.length > rules['max']
+      if rules['max'] && keywords.length > rules['max']
         @warnings << "#{keywords.length} keywords provided. Recommended maximum: #{rules['max']}"
       end
       
       # Check if keywords are from recommended taxonomy
-      all_keywords = collect_all_keywords(@schema['keyword_taxonomy'])
+      all_keywords = collect_all_keywords(@schema['keyword_taxonomy'] || {})
       unknown_keywords = keywords - all_keywords
       
       if unknown_keywords.any?
@@ -104,14 +143,14 @@ class TutorialMetadataValidator
         return
       end
       
-      rules = @schema['validation_rules']['packages']
+      rules = (@schema['validation_rules'] || {})['packages'] || {}
       
-      if packages.length > rules['max']
+      if rules['max'] && packages.length > rules['max']
         @warnings << "#{packages.length} packages listed. Consider limiting to #{rules['max']} most important packages."
       end
       
       # Check if packages are known
-      unknown_packages = packages - @schema['packages']
+      unknown_packages = packages - schema_list('packages')
       
       if unknown_packages.any?
         @warnings << "Unknown packages detected: #{unknown_packages.join(', ')}. If these are valid BEAST2 packages, please add them to the schema."
@@ -119,6 +158,26 @@ class TutorialMetadataValidator
     end
   end
   
+  # BEAST versions: quoted strings like '2.7', '2.7.x' or '2.7.7'.
+  VERSION_FIELDS = %w[beastversion_tutorial beastversion_package].freeze
+
+  def validate_versions(frontmatter)
+    VERSION_FIELDS.each do |field|
+      next unless frontmatter.key?(field) && !frontmatter[field].nil?
+      v = frontmatter[field]
+      if v.is_a?(Float) || v.is_a?(Integer)
+        @warnings << "#{field}: #{v} is unquoted; write it as '#{v}' (an unquoted 2.10 is read as 2.1)"
+        next
+      end
+      s = v.to_s.strip
+      if s =~ /\A(>=|<=|>|<|~|\^)/
+        @warnings << "#{field}: '#{s}' is a range; use the concrete version (e.g. '2.7')"
+      elsif s !~ /\A\d+\.\d+(\.(\d+|x))?\z/
+        @errors << "#{field}: '#{s}' is not a version like '2.7', '2.7.x' or '2.7.7'"
+      end
+    end
+  end
+
   def validate_legacy_fields(frontmatter)
     if frontmatter['status'] == 'deprecated'
       unless frontmatter['deprecated_reason'] && !frontmatter['deprecated_reason'].to_s.strip.empty?
@@ -132,7 +191,7 @@ class TutorialMetadataValidator
   end
   
   def check_recommended_fields(frontmatter)
-    @schema['recommended_fields'].each do |field|
+    schema_list('recommended_fields').each do |field|
       unless frontmatter.key?(field)
         @warnings << "Recommended field '#{field}' is missing"
       end
@@ -174,7 +233,8 @@ if __FILE__ == $0
     exit 1
   end
   
-  schema_file = options[:schema] || '_data/tutorial_schema.yml'
+  # tutorials/tutorial_schema.yml is the tracked schema; _data/ is generated and gitignored.
+  schema_file = options[:schema] || 'tutorials/tutorial_schema.yml'
   tutorial_file = ARGV[0]
   
   # Extract frontmatter from tutorial file
@@ -190,9 +250,9 @@ if __FILE__ == $0
     puts "=" * 60
     
     if result[:valid]
-      puts "✓ VALID"
+      puts "OK: VALID"
     else
-      puts "✗ INVALID"
+      puts "ERROR: INVALID"
       puts "\nErrors:"
       result[:errors].each { |e| puts "  - #{e}" }
     end
